@@ -10,6 +10,7 @@ What it does:
 
 - Switches the apt repository to the Duet3D **stable** or **unstable** channel.
 - Installs the latest release of that channel, or a specific version.
+- Only installs versions which have a [TeamGloomy firmware release](https://github.com/gloomyandy/RepRapFirmware/releases). Newer Duet3D versions are skipped until TeamGloomy releases them. If GitHub cannot be reached, no packages are changed.
 - Backs up and restores your board configuration in `/opt/dsf/conf/config.json` (`SpiDevice`, `GpioChipDevice`, `TransferReadyPin`, `CommunicationMethod`) so an upgrade doesn't reset it.
 - Switches between **SPI** and **USB** communication with the board.
 - Checks that `duetcontrolserver` is running afterwards and prints its log if not.
@@ -57,11 +58,11 @@ Enter choice [1-5]:
 | 4 | Restart the Duet services and run the health check |
 | 5 | Exit |
 
-**Installing (1 or 2).** The script refreshes the package list for the chosen channel and lists the available versions, newest first, with the RRF and DWC versions each one contains. Pick `0` for the latest release, a number for a specific version, `a` to show all versions, `b` to go back or `x` to exit.
+**Installing (1 or 2).** The script refreshes the package list for the chosen channel and lists the versions which have a TeamGloomy release, newest first, with the RRF and DWC versions each one contains. Pick `0` for the latest release, a number for a specific version, `a` to show all versions, `b` to go back or `x` to exit.
 
 ```
 === Select Version ===
-  0) Latest stable (Recommended)
+  0) Latest stable: 3.5.2 (Recommended)
   1) 3.5.2          RRF 3.5.2        DWC 3.5.2
   2) 3.5.1          RRF 3.5.1        DWC 3.5.1
   ...
@@ -84,7 +85,7 @@ Enter choice [1-3, default 1]: 1
 
 === Summary ===
 [INFO] Channel: stable
-[INFO] Version: latest-stable
+[INFO] Version: 3.5.2
 [INFO] Comms:   keep current
 [WARN] Duet services will be stopped during the upgrade.
 Proceed with installation? [y/N to Exit]
@@ -106,13 +107,13 @@ rrf_upgrade set-comms spi|usb
 | Argument | Description |
 |----------|-------------|
 | *(none)* | Interactive menu (see above). Needs a terminal; with piped input it prints the usage and exits. |
-| `latest-stable` | Install the latest release from the stable channel. |
-| `latest-unstable` | Install the latest release from the unstable channel. |
+| `latest-stable` | Install the latest version from the stable channel which has a TeamGloomy release. |
+| `latest-unstable` | Install the latest version from the unstable channel which has a TeamGloomy release. |
 | `<RRF_version>` | Install a specific version from the unstable channel, e.g. `3.4-b7`. Use the package version as listed by the interactive menu. |
 | `--comms spi\|usb` | Optional, used with a version. Also switch the communication method during the upgrade. If omitted, the current method is kept. |
 | `set-comms spi\|usb` | Only switch the communication method. No packages are installed or changed; the Duet services are restarted. |
 | `status` | Print the script, DSF, RRF and DWC versions, channel, communication method and DuetControlServer state as JSON. Skips the self-update so stdout is clean JSON. |
-| `versions [stable\|unstable]` | Print the available DSF versions (with their RRF/DWC versions) as JSON. With a channel it switches the apt repository to that channel first, like the interactive menu; without one it lists the current channel. |
+| `versions [stable\|unstable]` | Print the installable DSF versions (those with a TeamGloomy release, with their RRF/DWC versions) as JSON. With a channel it switches the apt repository to that channel first, like the interactive menu; without one it lists the current channel. |
 
 Examples:
 

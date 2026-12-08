@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.3.1"
+VERSION="0.4.0"
 
 # Scripts up to 0.0.11 re-exec themselves after a self-update with all arguments merged into one
 # (e.g. "set-comms usb"), so split a single argument containing whitespace back into words
@@ -16,6 +16,10 @@ SRC="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 DSF_CONF=/opt/dsf/conf/config.json
 
 FW_DOWNLOAD_TEMP_DIR="/tmp/teamgloomy_fw_temp"
+FW_RELEASES_URL="https://api.github.com/repos/gloomyandy/RepRapFirmware/releases?per_page=100"
+FW_ASSET_REGEX='firmware-.*-sbc-.*\.zip|STM32RepRapFirmwareSBC\.zip'
+FW_RELEASES=""
+FW_TAGS=""
 
 # --- COLORS & STYLING ---
 if [ -t 1 ]; then
@@ -105,6 +109,7 @@ main()
         apt-get -q update
         success "Updating packages finished"
     fi
+    resolve_version
     header "Downloading TeamGloomy firmware"
     get_teamgloomy_fw
     success "Downloading TeamGloomy firmware finished"
@@ -224,32 +229,82 @@ END
 
 install_packages()
 {
-    if [ "${RRF_VERSION}" == "latest-stable" ] || [ "${RRF_VERSION}" == "latest-unstable" ];
-    then
-        apt-get -y install --allow-downgrades -o Dpkg::Options::=--force-confnew \
-            duetcontrolserver \
-            duetpluginservice \
-            duetpimanagementplugin \
-            duetruntime \
-            duetsd \
-            duetsoftwareframework \
-            duettools \
-            duetwebcontrol \
-            duetwebserver \
-            reprapfirmware
-    else
-        apt-get -y install --allow-downgrades -o Dpkg::Options::=--force-confnew \
-            duetcontrolserver=${RRF_VERSION} \
-            duetpluginservice=${RRF_VERSION} \
-            duetpimanagementplugin=${RRF_VERSION} \
-            duetruntime=${RRF_VERSION} \
-            duetsd=1.1.0 \
-            duetsoftwareframework=${RRF_VERSION} \
-            duettools=${RRF_VERSION} \
-            duetwebcontrol=${RRF_VERSION} \
-            duetwebserver=${RRF_VERSION} \
-            reprapfirmware=${RRF_VERSION}-1
-    fi
+    apt-get -y install --allow-downgrades -o Dpkg::Options::=--force-confnew \
+        duetcontrolserver=${RRF_VERSION} \
+        duetpluginservice=${RRF_VERSION} \
+        duetpimanagementplugin=${RRF_VERSION} \
+        duetruntime=${RRF_VERSION} \
+        duetsd=1.1.0 \
+        duetsoftwareframework=${RRF_VERSION} \
+        duettools=${RRF_VERSION} \
+        duetwebcontrol=${RRF_VERSION} \
+        duetwebserver=${RRF_VERSION} \
+        reprapfirmware=$(latest_rrf_package "${RRF_VERSION}")
+}
+
+# Newest package revision of reprapfirmware (e.g. 3.7.0~rc.1-2) for a DSF version
+latest_rrf_package()
+{
+    local package
+    package=$(apt-cache madison reprapfirmware 2>/dev/null | awk -v prefix="$1-" 'index($3, prefix) == 1 {print $3}' | sort -V | tail -n1)
+    echo "${package:-$1-1}"
+}
+
+# Fetch the TeamGloomy releases once, FW_TAGS lists (newest first) those which ship SBC firmware
+load_fw_releases()
+{
+    [ -n "${FW_TAGS}" ] && return 0
+    FW_RELEASES=$(curl -s -f "${FW_RELEASES_URL}") || return 1
+    FW_TAGS=$(printf '%s' "${FW_RELEASES}" | jq -r --arg assets "${FW_ASSET_REGEX}" \
+        '.[] | select(any(.assets[]; .name | test($assets))) | .tag_name' 2>/dev/null | tr -d '\r')
+    [ -n "${FW_TAGS}" ]
+}
+
+# Print the newest TeamGloomy tag for a DSF version (3.7.0~rc.2 => v3.7.0-rc.2), fail if there is none
+# The match must be exact apart from a _N or +N suffix: 3.7.0 must not match 3.7.0-beta.1
+fw_tag_for()
+{
+    local wanted="v${1//\~/-}" tag
+    while read -r tag; do
+        if [[ "${tag}" == "${wanted}" || "${tag}" == "${wanted}"_* || "${tag}" == "${wanted}"+* ]]; then
+            echo "${tag}"
+            return 0
+        fi
+    done <<< "${FW_TAGS}"
+    return 1
+}
+
+# Turn latest-stable/latest-unstable into a version number and make sure that the version can be installed
+# Called before anything is downloaded or stopped, so it is safe to exit here
+resolve_version()
+{
+    load_fw_releases || die "Unable to retrieve the TeamGloomy releases from GitHub, no packages have been changed"
+    case "${RRF_VERSION}" in
+        latest-stable|latest-unstable|latest_stable|latest_unstable)
+            RRF_VERSION=$(list_dsf_versions | head -n1)
+            [ -n "${RRF_VERSION}" ] || die "No version with a TeamGloomy release found in the repository, no packages have been changed"
+            report_unreleased_versions
+            info "Latest version with a TeamGloomy release: ${C_BOLD}${RRF_VERSION}${C_RESET}"
+            ;;
+        *)
+            fw_tag_for "${RRF_VERSION}" > /dev/null \
+                || die "There is no TeamGloomy release for ${RRF_VERSION} yet, no packages have been changed"
+            list_apt_dsf_versions | grep -qxF "${RRF_VERSION}" \
+                || die "${RRF_VERSION} is not available in the Duet repository, no packages have been changed"
+            ;;
+    esac
+}
+
+# Tell the user which versions newer than the newest installable one are being held back
+report_unreleased_versions()
+{
+    local v skipped=()
+    while read -r v; do
+        fw_tag_for "$v" > /dev/null && break
+        skipped+=("$v")
+    done < <(list_apt_dsf_versions)
+    [ "${#skipped[@]}" -gt 0 ] && warn "Skipping ${skipped[*]}: no TeamGloomy release yet"
+    return 0
 }
 
 stop_rrf_services()
@@ -328,34 +383,17 @@ install_teamgloomy_fw_files()
 
 get_teamgloomy_fw()
 {
-    if [ "${RRF_VERSION}" == "latest-stable" ] || [ "${RRF_VERSION}" == "latest_stable" ]
+    local tag
+    tag=$(fw_tag_for "${RRF_VERSION}")
+    RELEASE_DATA=$(printf '%s' "${FW_RELEASES}" | jq --arg tag "${tag}" 'first(.[] | select(.tag_name == $tag))')
+    if [ -z "${RELEASE_DATA}" ]
     then
-        # Get the most recent non-prerelease, non-draft release
-        FW_REPO="https://api.github.com/repos/gloomyandy/RepRapFirmware/releases/latest"
-        RELEASE_DATA=$(curl -s "${FW_REPO}")
-    elif [ "${RRF_VERSION}" == "latest-unstable" ] || [ "${RRF_VERSION}" == "latest_unstable" ]
-    then
-        # Get the most recent release
-        FW_REPO="https://api.github.com/repos/gloomyandy/RepRapFirmware/releases"
-        RELEASE_DATA=$(curl -s "${FW_REPO}" | jq '.[0]')
-    else
-        # Get the release for a specific version
-        FW_REPO="https://api.github.com/repos/gloomyandy/RepRapFirmware/releases"
-        # Get data related to the last teamgloomy release for the selected Duet version
-        # The match must be anchored: otherwise 3.7.0 also matches 3.7.0-rc.x and 3.7.0-beta.x, and the
-        # oldest of those is installed last, overwriting the requested firmware
-        RELEASE_DATA=$(curl -s "${FW_REPO}" | jq --arg v "${RRF_VERSION//\~/-}" \
-            'first(.[] | select(.tag_name? | test("^v" + ($v | gsub("\\."; "\\.") | gsub("\\+"; "\\+")) + "(_.*)?$"))) // empty')
-    fi
-    if [ -z "${RELEASE_DATA}" ] || ! echo -E "${RELEASE_DATA}" | jq -e . > /dev/null 2>&1
-    then
-        warn "Unable to retrieve release data from GitHub for ${RRF_VERSION}, skipping firmware download"
-        return
+        die "Unable to read the TeamGloomy release data for ${RRF_VERSION}, no packages have been changed"
     fi
 
     # Get SBC related zip files for that release
     # NB: using jq -r to remove quotes for wget to work
-    ASSETS_URLS=$(echo -E "${RELEASE_DATA}" | jq -r '.assets[] | select(.name? | match("firmware-.*-sbc-.*\\.zip"|"STM32RepRapFirmwareSBC\\.zip")) | .browser_download_url')
+    ASSETS_URLS=$(echo -E "${RELEASE_DATA}" | jq -r --arg assets "${FW_ASSET_REGEX}" '.assets[] | select(.name? | test($assets)) | .browser_download_url')
 
     if [ -z "${ASSETS_URLS}" ]
     then
@@ -476,9 +514,18 @@ get_current_comms()
 
 # List the duetsoftwareframework versions available in the configured repositories, newest first
 # (same source of truth as https://github.com/DanalEstes/DuetVersions)
-list_dsf_versions()
+list_apt_dsf_versions()
 {
     apt-cache madison duetsoftwareframework 2>/dev/null | awk '{print $3}' | sort -uV -r
+}
+
+# Same list, limited to the versions with a TeamGloomy release (needs load_fw_releases first)
+list_dsf_versions()
+{
+    local v
+    while read -r v; do
+        fw_tag_for "$v" > /dev/null && echo "$v"
+    done < <(list_apt_dsf_versions)
 }
 
 # Machine readable output (for frontends such as a DWC plugin): JSON on stdout, nothing else
@@ -500,6 +547,10 @@ print_versions_json()
         apt-get -q update > /dev/null 2>&1
     else
         CHANNEL="$(get_current_channel)"
+    fi
+    if ! load_fw_releases; then
+        echo "Unable to retrieve the TeamGloomy releases from GitHub" >&2
+        return 1
     fi
     while read -r v; do
         [ -n "$v" ] && jq -n --arg v "$v" --arg d "$(describe_dsf_version "$v")" '{version: $v, description: $d}'
@@ -526,15 +577,21 @@ select_version()
     apt-get -q update > /dev/null 2>&1
     REPO_PREPARED=1
 
-    mapfile -t versions < <(list_dsf_versions)
-    if [ "${#versions[@]}" -eq 0 ]; then
-        error "No duetsoftwareframework versions found in the ${channel} repository"
+    if ! load_fw_releases; then
+        error "Unable to retrieve the TeamGloomy releases from GitHub"
         return 1
     fi
-    success "Found ${#versions[@]} versions in the ${channel} repository."
+
+    mapfile -t versions < <(list_dsf_versions)
+    if [ "${#versions[@]}" -eq 0 ]; then
+        error "No version with a TeamGloomy release found in the ${channel} repository"
+        return 1
+    fi
+    success "Found ${#versions[@]} versions in the ${channel} repository with a TeamGloomy release."
+    report_unreleased_versions
 
     header "Select Version"
-    echo -e "  0) ${C_GREEN}Latest ${channel}${C_RESET} (Recommended)"
+    echo -e "  0) ${C_GREEN}Latest ${channel}: ${versions[0]}${C_RESET} (Recommended)"
     local shown=0
     while [ "${shown}" -lt "${#versions[@]}" ] && [ "${shown}" -lt "${limit}" ]; do
         printf " %2d) %-14s ${C_CYAN}%s${C_RESET}\n" "$((shown + 1))" "${versions[$shown]}" "$(describe_dsf_version "${versions[$shown]}")"
@@ -548,7 +605,7 @@ select_version()
     while true; do
         read -r -p "Select version to install [0-${shown}, a, b or x]: " choice || exit 1
         case "${choice}" in
-            0) RRF_VERSION="latest-${channel}"; break ;;
+            0) RRF_VERSION="${versions[0]}"; break ;;
             a|A)
                 limit=${#versions[@]}
                 while [ "${shown}" -lt "${limit}" ]; do
@@ -676,7 +733,7 @@ if [ "${ACTION}" == "status" ]; then
     exit 0
 elif [ "${ACTION}" == "versions" ]; then
     print_versions_json
-    exit 0
+    exit $?
 fi
 
 self-update "${ALL_ARGS[@]}"
