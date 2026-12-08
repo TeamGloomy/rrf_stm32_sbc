@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.3.0"
+VERSION="0.3.1"
 
 # Scripts up to 0.0.11 re-exec themselves after a self-update with all arguments merged into one
 # (e.g. "set-comms usb"), so split a single argument containing whitespace back into words
@@ -342,7 +342,10 @@ get_teamgloomy_fw()
         # Get the release for a specific version
         FW_REPO="https://api.github.com/repos/gloomyandy/RepRapFirmware/releases"
         # Get data related to the last teamgloomy release for the selected Duet version
-        RELEASE_DATA=$(curl -s "${FW_REPO}" | jq '.[] | select(.tag_name? | match("v'${RRF_VERSION//\~/-}'(_.*)?"))')
+        # The match must be anchored: otherwise 3.7.0 also matches 3.7.0-rc.x and 3.7.0-beta.x, and the
+        # oldest of those is installed last, overwriting the requested firmware
+        RELEASE_DATA=$(curl -s "${FW_REPO}" | jq --arg v "${RRF_VERSION//\~/-}" \
+            'first(.[] | select(.tag_name? | test("^v" + ($v | gsub("\\."; "\\.") | gsub("\\+"; "\\+")) + "(_.*)?$"))) // empty')
     fi
     if [ -z "${RELEASE_DATA}" ] || ! echo -E "${RELEASE_DATA}" | jq -e . > /dev/null 2>&1
     then
